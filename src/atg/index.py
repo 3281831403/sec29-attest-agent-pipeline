@@ -1,18 +1,22 @@
 """A question starts at one host, so the table keeps that host's agents
 and, under each agent, the quote ids in arrival order.
 
-The packed form keeps one flat list per reading: id, host slot, agent,
-bank, depth and state slot, with the agent lists written alongside so a
-reader can skip the rebuild.
+The packed form is a compact, deterministic byte stream: a host table, an
+agent table, then one fixed-width record per reading (id, host slot, agent
+slot, bank, depth, state slot).  Rebuilding derives the per-agent id lists
+from the records, so the groups never need to be written twice.
 """
 
 from __future__ import annotations
 
-import json
+import struct
 
 from . import STATES, Tally
 
-_MAGIC = "AT1"
+_MAGIC = b"AT1"
+_HEADER = struct.Struct(">3sHH")
+_NAME = struct.Struct(">H")
+_RECORD = struct.Struct(">IHBBHB")
 
 
 def build(records, tally=None):
@@ -23,9 +27,7 @@ def build(records, tally=None):
         tally.charge(2)
         buckets = groups.setdefault(record["host"], {})
         ids = buckets.setdefault(record["agent"], [])
-        if not ids:
-            ids.append(record["id"])
-        tally.charge(2)
+        ids.append(record["id"])
     return {
         "records": list(records),
         "by_id": {record["id"]: record for record in records},
@@ -35,60 +37,86 @@ def build(records, tally=None):
 
 
 def serialize(index, tally=None):
-    """Write the table out as bytes."""
+    """Write the table out as deterministic bytes."""
     tally = Tally() if tally is None else tally
     names = index["keys"]
-    place = {name: position for position, name in enumerate(names)}
-    rows = []
+    host_slot = {name: position for position, name in enumerate(names)}
+
+    agents = sorted({record["agent"] for record in index["records"]})
+    agent_slot = {name: position for position, name in enumerate(agents)}
+    state_slot = {name: position for position, name in enumerate(STATES)}
+
+    chunks = [_HEADER.pack(_MAGIC, len(names), len(agents))]
+    for name in names:
+            chunks.append(_NAME.pack(len(name)))
+            chunks.append(name.encode("utf-8"))
+    for name in agents:
+            chunks.append(_NAME.pack(len(name)))
+            chunks.append(name.encode("utf-8"))
+
     for record in index["records"]:
         tally.charge(1)
-        rows.append(
-            {
-                "id": record["id"],
-                "host": place[record["host"]],
-                "agent": record["agent"],
-                "bank": record["bank"],
-                "depth": record["depth"],
-                "state": STATES.index(record["state"]),
-            }
+        chunks.append(
+            _RECORD.pack(
+                record["id"],
+                host_slot[record["host"]],
+                agent_slot[record["agent"]],
+                record["bank"],
+                record["depth"],
+                state_slot[record["state"]],
+            )
         )
-    payload = {
-        "m": _MAGIC,
-        "k": names,
-        "r": rows,
-        "g": {
-            name: {unit: list(ids) for unit, ids in sorted(index["groups"][name].items())}
-            for name in names
-        },
-    }
-    return json.dumps(payload, sort_keys=True, indent=1).encode("utf-8")
+    return b"".join(chunks)
 
 
 def deserialize(data):
     """Rebuild a table from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("m") != _MAGIC:
-        raise ValueError("unknown table payload")
-    names = list(payload["k"])
-    records = []
-    groups = {}
-    for packed in payload["r"]:
-        rid = packed["id"]
-        host = names[packed["host"]]
-        unit = packed["agent"]
-        records.append(
-            {
-                "id": int(rid),
-                "host": host,
-                "agent": unit,
-                "bank": int(packed["bank"]),
-                "quote": "",
-                "depth": int(packed["depth"]),
-                "claim": "",
-                "state": STATES[packed["state"]],
-            }
-        )
-        groups.setdefault(host, {}).setdefault(unit, []).append(int(rid))
+    try:
+        if data[:3] != _MAGIC:
+            raise ValueError("unknown table payload")
+        offset = _HEADER.size
+        _, host_count, agent_count = _HEADER.unpack_from(data, 0)
+
+        names = []
+        for _ in range(host_count):
+            (length,) = _NAME.unpack_from(data, offset)
+            offset += _NAME.size
+            names.append(data[offset:offset + length].decode("utf-8"))
+            offset += length
+
+        agents = []
+        for _ in range(agent_count):
+            (length,) = _NAME.unpack_from(data, offset)
+            offset += _NAME.size
+            agents.append(data[offset:offset + length].decode("utf-8"))
+            offset += length
+
+        records = []
+        groups = {}
+        record_size = _RECORD.size
+        while offset < len(data):
+            rid, host_pos, agent_pos, bank, depth, state_pos = _RECORD.unpack_from(
+                data, offset
+            )
+            offset += record_size
+            host = names[host_pos]
+            unit = agents[agent_pos]
+            records.append(
+                {
+                    "id": int(rid),
+                    "host": host,
+                    "agent": unit,
+                    "bank": int(bank),
+                    "quote": "",
+                    "depth": int(depth),
+                    "claim": "",
+                    "state": STATES[state_pos],
+                }
+            )
+            groups.setdefault(host, {}).setdefault(unit, []).append(int(rid))
+    except (ValueError, IndexError, struct.error, UnicodeDecodeError) as exc:
+        raise ValueError("unknown table payload") from exc
+
     return {
         "records": records,
         "by_id": {record["id"]: record for record in records},

@@ -11,7 +11,6 @@ more.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import re
 
@@ -40,7 +39,7 @@ def read(lines, tally=None):
         refused[code] = refused.get(code, 0) + 1
 
     for line in lines:
-        tally.charge(2)
+        tally.charge(1)
         parts = line.strip().split(",")
         if len(parts) != 6:
             refuse("bad_shape")
@@ -48,6 +47,9 @@ def read(lines, tally=None):
         host, agent, bank_text, quote, depth_text, claim = parts
         if not _HOST.match(host):
             refuse("bad_host")
+            continue
+        if not _AGENT.match(agent):
+            refuse("bad_agent")
             continue
         if not _DEC.match(bank_text):
             refuse("bad_bank")
@@ -69,8 +71,9 @@ def read(lines, tally=None):
         if claim not in CLAIMS:
             refuse("bad_claim")
             continue
-        state = claim
-        tally.charge(3)
+        # The claim is advisory: the HMAC tag is what decides the state.
+        state = "good" if quote == honest(host, agent, bank) else "bad"
+        tally.charge(2)
         records.append(
             {
                 "id": len(records),
