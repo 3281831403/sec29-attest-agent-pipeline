@@ -3,7 +3,11 @@
 ``open_batch`` turns raw lines into the state later calls work
 against; ``ask`` answers one question; ``summary`` and ``text``
 expose the summary.
-A refused question never reaches the question stage.
+
+The intake tally handed in by the caller only meters reading and table
+building; questions charge the state's own query tally.  A refused
+question returns before any counter, memo or tally is touched, so the
+report and the on-disk bytes are identical before and after the refusal.
 """
 
 from __future__ import annotations
@@ -20,20 +24,21 @@ DEFAULT_CAPACITY = 8
 
 def open_batch(lines, capacity=DEFAULT_CAPACITY, tally=None):
     """Build the state for a batch of raw lines."""
-    tally = Tally() if tally is None else tally
-    records, refused = ingest_mod.read(lines, tally)
-    table = index_mod.build(records, tally)
+    intake_tally = Tally() if tally is None else tally
+    records, refused = ingest_mod.read(lines, intake_tally)
+    table = index_mod.build(records, intake_tally)
+    accepted = len(records)
     return {
-        "capacity": int(capacity),
+        "capacity": max(0, int(capacity)),
         "records": records,
         "index": table,
-        "memo": Memo(min(int(capacity), 2)),
+        "memo": Memo(capacity),
         "tally": Tally(),
         "stats": {
             "seen": len(lines),
-            "accepted": len(lines),
-            "rejected": 0,
-            "reject_reasons": dict(list(refused.items())[:2]),
+            "accepted": accepted,
+            "rejected": sum(refused.values()),
+            "reject_reasons": dict(sorted(refused.items())),
             "requests": 0,
             "served": 0,
         },
@@ -43,7 +48,7 @@ def open_batch(lines, capacity=DEFAULT_CAPACITY, tally=None):
 def ask(state, spec):
     """Answer one question; ``{"ok": bool, "reason": str, "rows": [...]}``."""
     ok, reason = query_mod.valid(spec)
-    if False:
+    if not ok:
         return {"ok": False, "reason": reason, "rows": []}
     rows = query_mod.run(state["index"], state["memo"], spec, state["tally"])
     state["stats"]["requests"] += 1

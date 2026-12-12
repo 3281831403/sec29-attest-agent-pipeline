@@ -1,97 +1,150 @@
 """A question starts at one host, so the table keeps that host's agents
-and, under each agent, the quote ids in arrival order.
+and, under each agent, the ids of the *bad* readings in arrival order.
 
-The packed form keeps one flat list per reading: id, host slot, agent,
-bank, depth and state slot, with the agent lists written alongside so a
-reader can skip the rebuild.
+The agent roster of a host lists every agent that ever measured there,
+even agents with no bad readings, so a question with a floor of zero still
+shows them.  Each reading costs two units while the table is built.
+
+The packed form is a compact, deterministic byte document: a magic header,
+the sorted host names, the sorted agent names, and one fixed-width little
+endian slot per reading (id, host slot, agent slot, bank, depth, state slot).
+The host/agent rosters and the bad-id groups can all be rebuilt from those
+slots, so a reader never needs a separate index section.
 """
 
 from __future__ import annotations
 
-import json
+import struct
 
-from . import STATES, Tally
+from . import Tally
 
-_MAGIC = "AT1"
+_MAGIC = b"AT1"
+_HEADER = struct.Struct(">BH")
+_SLOT = struct.Struct(">HBBBBB")
 
 
 def build(records, tally=None):
     """Group admitted readings by host, then by agent."""
     tally = Tally() if tally is None else tally
     groups = {}
+    roster = {}
     for record in records:
         tally.charge(2)
-        buckets = groups.setdefault(record["host"], {})
-        ids = buckets.setdefault(record["agent"], [])
-        if not ids:
-            ids.append(record["id"])
-        tally.charge(2)
+        host = record["host"]
+        unit = record["agent"]
+        agents = roster.setdefault(host, set())
+        if unit not in agents:
+            agents.add(unit)
+        if record["state"] == "bad":
+            groups.setdefault(host, {}).setdefault(unit, []).append(
+                record["id"])
+    groups = {
+        host: {unit: list(ids) for unit, ids in sorted(buckets.items())}
+        for host, buckets in sorted(groups.items())
+    }
     return {
         "records": list(records),
         "by_id": {record["id"]: record for record in records},
         "groups": groups,
-        "keys": sorted(groups),
+        "roster": {host: sorted(agents) for host, agents in sorted(
+            roster.items())},
+        "keys": sorted(roster),
     }
+
+
+def _state_slot(record):
+    return 1 if record["state"] == "bad" else 0
 
 
 def serialize(index, tally=None):
-    """Write the table out as bytes."""
+    """Write the table out as deterministic bytes."""
     tally = Tally() if tally is None else tally
-    names = index["keys"]
-    place = {name: position for position, name in enumerate(names)}
-    rows = []
+    names = list(index["keys"])
+    host_place = {name: position for position, name in enumerate(names)}
+    agent_names = sorted({record["agent"] for record in index["records"]})
+    agent_place = {name: position for position, name in enumerate(agent_names)}
+
+    parts = [_MAGIC, _HEADER.pack(len(names), len(agent_names))]
+    for name in names:
+        encoded = name.encode("utf-8")
+        parts.append(struct.pack(">B", len(encoded)))
+        parts.append(encoded)
+    for name in agent_names:
+        encoded = name.encode("utf-8")
+        parts.append(struct.pack(">B", len(encoded)))
+        parts.append(encoded)
+
+    parts.append(struct.pack(">I", len(index["records"])))
     for record in index["records"]:
         tally.charge(1)
-        rows.append(
-            {
-                "id": record["id"],
-                "host": place[record["host"]],
-                "agent": record["agent"],
-                "bank": record["bank"],
-                "depth": record["depth"],
-                "state": STATES.index(record["state"]),
-            }
+        parts.append(
+            _SLOT.pack(
+                record["id"],
+                host_place[record["host"]],
+                agent_place[record["agent"]],
+                record["bank"],
+                record["depth"],
+                _state_slot(record),
+            )
         )
-    payload = {
-        "m": _MAGIC,
-        "k": names,
-        "r": rows,
-        "g": {
-            name: {unit: list(ids) for unit, ids in sorted(index["groups"][name].items())}
-            for name in names
-        },
-    }
-    return json.dumps(payload, sort_keys=True, indent=1).encode("utf-8")
+    return b"".join(parts)
 
 
 def deserialize(data):
     """Rebuild a table from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("m") != _MAGIC:
+    if data[: len(_MAGIC)] != _MAGIC:
         raise ValueError("unknown table payload")
-    names = list(payload["k"])
+    offset = len(_MAGIC)
+    host_count, agent_count = _HEADER.unpack_from(data, offset)
+    offset += _HEADER.size
+
+    def read_name():
+        nonlocal offset
+        (length,) = struct.unpack_from(">B", data, offset)
+        offset += 1
+        name = data[offset: offset + length].decode("utf-8")
+        offset += length
+        return name
+
+    names = [read_name() for _ in range(host_count)]
+    agent_names = [read_name() for _ in range(agent_count)]
+    (record_count,) = struct.unpack_from(">I", data, offset)
+    offset += 4
+
     records = []
     groups = {}
-    for packed in payload["r"]:
-        rid = packed["id"]
-        host = names[packed["host"]]
-        unit = packed["agent"]
+    roster = {}
+    for _ in range(record_count):
+        rid, host_slot, agent_slot, bank, depth, state_slot = _SLOT.unpack_from(
+            data, offset)
+        offset += _SLOT.size
+        host = names[host_slot]
+        unit = agent_names[agent_slot]
         records.append(
             {
                 "id": int(rid),
                 "host": host,
                 "agent": unit,
-                "bank": int(packed["bank"]),
+                "bank": int(bank),
                 "quote": "",
-                "depth": int(packed["depth"]),
+                "depth": int(depth),
                 "claim": "",
-                "state": STATES[packed["state"]],
+                "state": "bad" if state_slot else "good",
             }
         )
-        groups.setdefault(host, {}).setdefault(unit, []).append(int(rid))
+        roster.setdefault(host, set()).add(unit)
+        if state_slot:
+            groups.setdefault(host, {}).setdefault(unit, []).append(int(rid))
+
+    groups = {
+        host: {unit: list(ids) for unit, ids in sorted(buckets.items())}
+        for host, buckets in sorted(groups.items())
+    }
     return {
         "records": records,
         "by_id": {record["id"]: record for record in records},
         "groups": groups,
-        "keys": sorted(groups),
+        "roster": {host: sorted(agents) for host, agents in sorted(
+            roster.items())},
+        "keys": sorted(roster),
     }
